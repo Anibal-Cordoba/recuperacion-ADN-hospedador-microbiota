@@ -1,0 +1,4 @@
+universo	160278
+muestra	2000
+semilla	42
+metodo	pandas.DataFrame.sample(random_state=semilla), sin reemplazo

@@ -1,0 +1,31 @@
+# raiz_drive: COMENTADA (2026-10-17) -- modo Drive retirado, ver "Cómo entran
+# las muestras" en herramienta/README.md. Sin uso: la regla que la leia
+# (rule preparar) esta comentada en el Snakefile. Si se retoma el modo Drive,
+# descomentar aca Y en el Snakefile. Montada via rclone (remoto "gdrive",
+# scope drive.readonly), ver ../tesis/scripts_piloto/montar_drive.sh --
+# SE ABRE EN MODO LECTURA, el pipeline nunca escribia ni borraba nada adentro.
+# raiz_drive: "/home/anibal/drive_zymo"
+
+# tabla_muestras: SIN valor por defecto a proposito (2026-10-18), igual que
+# corrida -- se pasa SIEMPRE por linea de comando (--config tabla_muestras=<ruta>,
+# o como argumento de correr_cluster.sh). Con un valor fijo aca, olvidarse de
+# pasarla procesaria en silencio otra tabla en vez de fallar.
+indice_humano: "ref/GRCh38"        # prefijo del indice bowtie2-build
+modo_bowtie2: "--very-sensitive"   # el piloto con --sensitive salió rápido (bowtie2 rechaza el 99,6% al toque), se aprovecha
+kraken_db: "ref/k2_pluspf"         # base COMPLETA (109,9 GB indice, sin capar) -- indicacion
+                                    # del director: probar con esta version en el cluster,
+                                    # pidiendo un nodo entero. La capada (k2_pluspf_16gb,
+                                    # 14,9 GB) era solo por el limite de RAM de la PC local.
+ram_total_gb: 15                   # techo de RAM disponible en Linux (Ryzen 7 4000 series) -- SOLO PARA LOCAL. En el cluster, override con --config ram_total_gb=125
+
+# corrida: SIN valor por defecto a proposito (2026-09-27) -- nombra la carpeta
+# dentro de res/ y bench/ para ESTA corrida (separa piloto local, piloto en el
+# cluster y la corrida completa de las 93, sin que una pise los resultados de
+# otra). Se pasa SIEMPRE por linea de comando, nunca fijo aca: si quedara un
+# valor aca, olvidarse de pasar --config corrida=X reescribiria en silencio
+# esa corrida en vez de fallar. Ejemplo: --config corrida=piloto3_cluster
+
+# umbral de MAPQ para la cobertura nuclear sin duplicados (paso 0 del prompt):
+# mismo valor que UMBRAL_COBERTURA de resumen_muestra.py -- hoy son dos fuentes,
+# por eso hay que mantenerlos iguales hasta unificarlos.
+umbral_mapq_cobertura: 30

@@ -1,0 +1,12 @@
+# Fuerza LF en el repo para el codigo que corre en el cluster (Linux). Sin
+# esto, un editor/script de Windows puede volver a resavear estos archivos en
+# CRLF (ya paso una vez, 2026-10-17: toda la reestructuracion a herramienta/
+# y tesis/ quedo en CRLF salvo lo que se edito con una herramienta que no
+# traduce newlines) -- con el shebang en CRLF, sbatch/bash fallan con "bad
+# interpreter" apenas se corre en el cluster.
+*.sh  text eol=lf
+*.py  text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.md  text eol=lf
+Snakefile text eol=lf

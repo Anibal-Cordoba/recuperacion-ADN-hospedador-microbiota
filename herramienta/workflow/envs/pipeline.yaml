@@ -1,0 +1,23 @@
+name: tesina
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12
+  - snakemake-minimal=9.26.1
+  - pandas=3.0.5
+  - matplotlib=3.10.9
+  - fastp=1.3.6
+  - bowtie2=2.5.5
+  - samtools=1.24
+  - mosdepth=0.3.14   # cobertura nuclear sin duplicados (paso 0)
+  - kraken2=2.17.1
+  - rclone=1.75.1
+  - requests=2.34.2   # modulo de SNPs nutrigenomicos: API REST de Ensembl (panel_ensembl_cache.py)
+  - pip
+  - pip:
+      # via pip, no conda: conda-forge/bioconda resuelven a un multiqc viejo
+      # (1.8) incompatible con python=3.12 -- verificado, el solver tira
+      # conflicto. pip instala 1.35 sin problema.
+      - multiqc==1.35
+      - pyarrow==25.0.1   # modulo de SNPs nutrigenomicos: leer el dataset de De Filippis (.parquet)

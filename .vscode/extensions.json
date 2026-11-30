@@ -1,0 +1,7 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "snakemake.snakemake-lang",
+    "redhat.vscode-yaml"
+  ]
+}

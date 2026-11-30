@@ -1,0 +1,729 @@
+# Snakefile — recuperación de ADN del hospedador en metagenomas fecales
+#
+# Se ejecuta SIEMPRE parado dentro de herramienta/: todas las rutas del flujo
+# son relativas a esa carpeta.
+#
+# Uso:  CORRIDA=<nombre> sbatch correr_cluster.sh <ruta/a/tabla_muestras.tsv>
+#       snakemake --cores 12 --config tabla_muestras=<ruta> corrida=<nombre> \
+#                 datos_predescargados=<ruta>
+#       snakemake --cores 12 -n --config ...   (dry-run: qué haría sin hacerlo)
+#
+# MEDICIÓN: cada regla mide tiempo y RAM con benchmark: de snakemake
+# (bench/{regla}/{muestra}.tsv). Antes también se medía con /usr/bin/time -v
+# (bench/{regla}/{muestra}.time.txt); se sacó por redundante. La función que
+# envuelve cada shell (pipefail(), antes medir() -- renombrada 2026-10-17
+# porque ya no medía nada) solo aplica set -euo pipefail.
+
+import pandas as pd
+
+configfile: "config/config.yaml"
+
+# ---- tabla de muestras: una fila por muestra ----
+# Sin valor en config.yaml (2026-10-18): sin --config tabla_muestras=<ruta>
+# falla ACA con KeyError, en vez de procesar en silencio otra tabla.
+M = pd.read_csv(config["tabla_muestras"], sep="\t").set_index("muestra", drop=False)
+MUESTRAS = list(M.index)
+GRUPOS = sorted(M["grupo"].unique())
+
+# columnas de res/{corrida}/reporte/parcial/{m}.tsv y
+# res/{corrida}/reporte/fraccion_hospedador.tsv, en el mismo orden en que las
+# escribe workflow/scripts/resumen_muestra.py
+# Reorganizado 2026-10-09: el TSV guarda SOLO valores primitivos (conteos y
+# profundidades medidas) -- nada de fracciones/porcentajes/razones, esos se
+# calculan en R (ver ../tesis/analisis/). Convencion de nombres, documentada
+# tambien en res/{corrida}/reporte/fraccion_hospedador_columnas.md (la escribe
+# reporte_fraccion, al lado del TSV):
+#   sin prefijo -> conteo absoluto de lecturas
+#   cobertura_  -> profundidad por base (mosdepth, siempre sin duplicados)
+#   frac_       -> proporcion de 0 a 1 (frac_duplicados_* son las unicas
+#                  excepciones a "solo primitivos": vienen ya calculadas de
+#                  markdup/fastp, no se recalculan aca)
+# A dos umbrales fijos (20 y 30, ver UMBRALES_COBERTURA) -- no un barrido de
+# 5, que ya cumplio su proposito de justificar 30 (ver rule barrido_mapq,
+# comentada mas abajo, no eliminada). OJO: esta misma reorganizacion le saco
+# las columnas frac_host_q0..q42 que esa regla consume, asi que descomentarla
+# hoy falla -- habria que revertir tambien esa parte.
+COLUMNAS_RESUMEN = ["muestra", "lecturas_qc",
+                    "host_q20", "host_q30",
+                    "lecturas_chrM_q20", "lecturas_chrM_q30",
+                    "lecturas_nuclear_q20", "lecturas_nuclear_q30",
+                    "lecturas_otros_q20", "lecturas_otros_q30",
+                    "cobertura_nuclear_q20", "cobertura_nuclear_q30",
+                    "cobertura_chrM_q20", "cobertura_chrM_q30",
+                    "frac_duplicados_host", "frac_duplicados_libreria"]
+
+# columnas de res/{corrida}/reporte/sexo/{m}.tsv y
+# res/{corrida}/reporte/sexo_genetico.tsv (C13), en el mismo orden en que las
+# escribe workflow/scripts/sexo_genetico.py
+COLUMNAS_SEXO = ["muestra", "lecturas_chrX", "largo_chrX", "lecturas_chrY", "largo_chrY",
+                  "densidad_chrX", "densidad_chrY", "razon_y_x", "sexo_predicho",
+                  "lecturas_autosomas", "largo_autosomas", "densidad_autosomas", "razon_x_auto"]
+
+
+# columnas de res/{corrida}/reporte/parcial_kraken/{m}.tsv y
+# res/{corrida}/reporte/kraken_control.tsv (C4), en el mismo orden en que las
+# escribe workflow/scripts/resumen_kraken.py
+COLUMNAS_KRAKEN = ["muestra", "lecturas_kraken", "no_humano", "pct_no_humano"]
+
+# ---- datos ya descargados (cluster): si esta seteado, fastp lee de aca directo,
+# sin pasar por la regla 'preparar' -- evita copiar-y-despues-borrar algo que ya
+# esta local y quieto (lo bajo antes workflow/scripts/descargar_n90_cluster.sh).
+# Espera archivos nombrados {muestra}_{grupo}_R{1,2}.fastq.gz, igual que los deja
+# ese script.
+# Ausente/vacio: _entrada_fastp cae a crudo/{m}_{sufijo}.fastq.gz (modo Drive,
+# rule preparar) -- COMENTADA (2026-10-17), ver nota ahi. Sin esa regla, dejar
+# DATOS_PRE vacio hoy hace fallar la corrida (crudo/ nunca se llena), no
+# correr el piloto local.
+# config[...] y no config.get(...) (2026-10-17): sin --config
+# datos_predescargados=<ruta> falla ACA con KeyError, en vez de buscar
+# los fastq en "None/..." y fallar mas adelante con un error confuso.
+DATOS_PRE = config["datos_predescargados"]
+
+# ---- carpeta de la corrida: separa resultados por corrida (piloto local,
+# piloto en el cluster, corrida completa de las 90) sin que una pise los de
+# otra -- todo termina en res/{CORRIDA}/... y bench/{CORRIDA}/...
+# SIN default a proposito (2026-09-27): config["corrida"], no config.get(...,
+# "piloto_local"). Con default, olvidarse de pasar --config corrida=X no
+# fallaba -- reescribia en silencio la ultima corrida que haya quedado en
+# config.yaml (casi paso con el piloto3_cluster). Ahora, sin --config
+# corrida=X (o sin la clave en config.yaml), esto tira KeyError y no corre
+# nada, en vez de pisar una corrida existente sin avisar.
+CORRIDA = config["corrida"]
+RES   = f"res/{CORRIDA}"
+BENCH = f"bench/{CORRIDA}"
+LOGS  = f"logs/{CORRIDA}"
+
+
+#def _entrada_fastp(w, sufijo):
+#    if DATOS_PRE:
+#        grupo = M.loc[w.m, "grupo"]
+#        return f"{DATOS_PRE}/{w.m}_{grupo}_{sufijo}.fastq.gz"
+#    return f"crudo/{w.m}_{sufijo}.fastq.gz"
+
+def _entrada_fastp(w, sufijo):
+    grupo = M.loc[w.m, "grupo"]
+    return f"{DATOS_PRE}/{w.m}_{grupo}_{sufijo}.fastq.gz"
+
+def pipefail(cmd):
+    """Envuelve un comando de shell con bash -c 'set -euo pipefail; ...', para
+    que un fallo a mitad de un pipe (ej. 'bowtie2 | samtools view | samtools
+    sort') haga fallar la regla en vez de perderse silenciosamente.
+
+    set -euo pipefail va DENTRO del bash -c: sin eso, en un pipe como
+    'bowtie2 | samtools view | samtools sort' un fallo de bowtie2 se perdería y
+    snakemake daría el trabajo por bueno con un BAM truncado.
+    Verificado: con pipefail, un fallo en el primer comando hace fallar la regla
+    y snakemake borra la salida incompleta.
+
+    (Hasta 2026-10-17 se llamaba medir(): también envolvía cada shell con
+    /usr/bin/time -v para medir tiempo/RAM -- ver la nota de MEDICIÓN al
+    principio del archivo. Eso se sacó por redundante con el benchmark: de
+    Snakemake, y quedó solo el wrapper de pipefail, así que el nombre dejó de
+    tener sentido.)
+
+    OJO si agregás reglas: el comando va dentro de bash -c '...', asi que NO puede
+    contener comillas simples. Verificado: shell: pipefail("echo 'hola' > {output}")
+    falla con "Error in rule" y no crea la salida. Si necesitás comillas, usá dobles
+    ("echo \\"hola\\"") o mové el comando a un script en scripts/ como hicimos con
+    preparar_muestra.py.
+    """
+    return "bash -c 'set -euo pipefail; " + cmd + "'"
+
+
+# ---- regla objetivo: qué querés obtener al final ----
+rule all:
+    input:
+        expand(RES + "/qc/{m}_fastp.html",        m=MUESTRAS),
+        expand(RES + "/host/{m}.human.R1.fastq.gz", m=MUESTRAS),
+        expand(RES + "/bam/{m}.idxstats.txt",     m=MUESTRAS),
+        expand(RES + "/kraken/{m}.report.txt",    m=MUESTRAS),
+        RES + "/reporte/fraccion_hospedador.tsv",
+        RES + "/reporte/sexo_genetico.tsv",
+        RES + "/reporte/kraken_control.tsv",
+        # barrido_mapq.png COMENTADA (2026-10-09): cumplio su proposito --
+        # justifico con datos el umbral 30 que ahora esta fijo en
+        # UMBRALES_COBERTURA. Su insumo (frac_host_q0..q42, cobertura_chrM_q0..q42)
+        # ya no se calcula (fraccion_hospedador.tsv se reorganizo a solo
+        # primitivos en q20/q30). Se deja la regla (mas abajo) y el script
+        # (figura_barrido_mapq.py) SIN BORRAR, por la justificacion metodologica
+        # del umbral -- es recuperable de git de cualquier forma, pero cuesta
+        # cero dejar la nota ademas.
+        # RES + "/reporte/barrido_mapq.png",
+        RES + "/reporte/recursos.tsv",
+        RES + "/reporte/recursos_resumen.tsv",
+        RES + "/reporte/recursos.png",
+        RES + "/reporte/entorno.txt",
+        expand(RES + "/multiqc/{grupo}/multiqc_report.html", grupo=GRUPOS),
+        # modulo de panel de SNPs nutrigenomicos (prompt.md) -- panel GWAS (944,
+        # completo). Los paneles secundarios (int/full) se comentaron del todo
+        # (2026-10-17, decision tomada): la cobertura nuclear global ya medida
+        # con mosdepth (cobertura_nuclear_q20/q30, paso 0) es la comparacion que
+        # hace falta para ver si hay sesgo regional -- no aportaban una medicion
+        # nueva. Para volver a pedirlos: descomentar el muestreo de int/full en
+        # panel_extraer_rs.py, los outputs correspondientes en rule
+        # panel_extraer_rs, rule panel_resumen_global, y sus wildcard_constraints
+        # (hoy "gwas|nutrigen").
+        # panel gwas COMENTADO (2026-10-13): se reemplaza por "nutrigen" --
+        # el panel gwas trae SNPs con evidencia de asociacion a ENFERMEDAD
+        # (columnas GWAS_DISEASE/TRAIT, GWAS_OR-BETA), que es lo contrario
+        # de lo que se busca en un panel nutrigenomico general. Se deja la
+        # regla (panel_resumen_gwas, mas abajo) comentada por si se necesita
+        # comparar contra el panel viejo; el script (panel_resumen_gwas.py) se
+        # borro al reorganizar el repo (2026-10-17), recuperable de git si hace
+        # falta.
+        # RES + "/reporte/panel_gwas_larga.tsv.gz",
+        # RES + "/reporte/panel_gwas_por_snp.tsv",
+        # RES + "/reporte/panel_gwas_por_muestra.tsv",
+        # RES + "/reporte/panel_gwas_global.tsv",
+        # panel nutrigen (2026-10-13): panel PRINCIPAL nuevo -- mismo universo
+        # que "int" (63.581 rs, sin evidencia de enfermedad), filtrado por
+        # frecuencia alelica (MAF > 0.05, ver panel_coordenadas.py) en vez de
+        # por evidencia GWAS. Mismo detalle que gwas tenia (las 4 salidas).
+        RES + "/reporte/panel_nutrigen_larga.tsv.gz",
+        RES + "/reporte/panel_nutrigen_por_snp.tsv",
+        RES + "/reporte/panel_nutrigen_por_muestra.tsv",
+        RES + "/reporte/panel_nutrigen_global.tsv",
+        RES + "/reporte/duplicados_resumen.tsv",
+
+
+# ---- 0. registrar el entorno: sin esto los tiempos no son interpretables ----
+rule entorno:
+    output: RES + "/reporte/entorno.txt"
+    params:
+        idx = config["indice_humano"],
+        db  = config["kraken_db"],
+    shell: "bash workflow/scripts/registrar_entorno.sh {output} {params.idx} {params.db}"
+
+
+# ---- 1. COMENTADA: el pipeline ya no trae muestras de Drive, solo
+# lee de DATOS_PRE. Si hace falta volver a traerlas de Drive, descomentar
+# esta regla y "raiz_drive" en config.yaml -- OJO: preparar_muestra.py hoy
+# vive en tesis/codigo/, no en workflow/scripts/ donde esta regla lo busca.
+# rule preparar:
+#     output:
+#         r1 = temp("crudo/{m}_R1.fastq.gz"),
+#         r2 = temp("crudo/{m}_R2.fastq.gz"),
+#     params:
+#         raiz = config["raiz_drive"],
+#         zid  = lambda w: M.loc[w.m, "zymo_id"],
+#     resources: red = 1
+#     benchmark: BENCH + "/preparar/{m}.tsv"
+#     log: LOGS + "/preparar/{m}.log"
+#     shell:
+#         pipefail('python workflow/scripts/preparar_muestra.py {wildcards.m} "{params.raiz}" crudo '
+#               '{params.zid} > {log} 2>&1')
+
+
+# ---- 2. control de calidad ----
+rule fastp:
+    input:
+        r1 = lambda w: _entrada_fastp(w, "R1"),
+        r2 = lambda w: _entrada_fastp(w, "R2"),
+    output:
+        r1   = temp(RES + "/qc/{m}.clean.R1.fastq.gz"),
+        r2   = temp(RES + "/qc/{m}.clean.R2.fastq.gz"),
+        html = RES + "/qc/{m}_fastp.html",
+        json = RES + "/qc/{m}_fastp.json",
+    threads: 4
+    benchmark: BENCH + "/fastp/{m}.tsv"
+    log: LOGS + "/fastp/{m}.log"
+    shell:
+        # --cut_right: ventana deslizante que recorre la lectura desde el extremo 5'
+        # hacia el 3' y, en la primera ventana con calidad media < umbral, corta
+        # esa ventana y todo lo que queda a su derecha (default fastp: ventana
+        # 4pb, calidad media >=20) -- bowtie2 corre extremo-a-extremo
+        # (sin --local), asi que una cola de mala calidad sin recortar puede hacer
+        # fallar el alineamiento entero de una lectura que por lo demas era buena.
+        # length_required se deja en 50 a proposito (no tocar sin remedir el impacto).
+        pipefail("fastp -i {input.r1} -I {input.r2} -o {output.r1} -O {output.r2} "
+              "--detect_adapter_for_pe --correction --cut_right --length_required 50 "
+              "--html {output.html} --json {output.json} --thread {threads} 2> {log}")
+
+
+# ---- 2b. MultiQC por grupo clinico ----
+# Un reporte por grupo (no uno global), juntando el fastp.json de cada muestra
+# de ese grupo. No hace falta correr FastQC aparte sobre las lecturas crudas
+# para tener el "antes": el propio json de fastp ya trae before_filtering Y
+# after_filtering en el mismo archivo (verificado en un json real), y MultiQC
+# grafica ambos automaticamente -- ya es la comparacion pre/post trimeado.
+rule multiqc_grupo:
+    input:
+        lambda w: expand(RES + "/qc/{m}_fastp.json",
+                         m=sorted(M[M["grupo"] == w.grupo].index))
+    output:
+        html = RES + "/multiqc/{grupo}/multiqc_report.html",
+    log: LOGS + "/multiqc/{grupo}.log"
+    shell:
+        pipefail("multiqc {input} --outdir " + RES + "/multiqc/{wildcards.grupo} --force 2> {log}")
+
+
+# ---- 3. separar lecturas del hospedador ----
+# Sin -f 2 (pareja "correctamente pareada") a proposito: un SNP puede estar cubierto
+# por una sola de las dos lecturas del par, y -f 2 tiraba las DOS si la otra no
+# alineaba a nada -- en el piloto eso descartaba lecturas humanas de verdad (~2.835
+# de ~40 M en una muestra, via logs/bowtie2/*.log). -F 260 = no mapeada (4) + secundaria
+# (256). El control de falsos positivos sigue siendo kraken2_control, no un filtro de MAPQ.
+#
+# SIN -q (correccion C1): el BAM guardado no filtra por
+# calidad de mapeo -- si se filtrara aca, ese conteo se pierde para siempre y exigiria
+# realinear las 93 muestras para recuperarlo. El umbral de MAPQ se aplica despues, aguas
+# abajo (workflow/scripts/cobertura_utils.py), sobre este mismo BAM ya escrito, para
+# distintos pisos {0,10,20,30,42} sin volver a alinear nada.
+#
+# markdup (C14.1): MARCA duplicados de PCR (flag 0x400),
+# no los elimina -- la guia pide reportar la tasa, no limpiar la capa nuclear (a
+# 0,005-0,03x borrar una lectura por error puede tirar evidencia que no se recupera).
+# Se midio empiricamente en el piloto local: 9-14% de duplicados, que infla la
+# cobertura de chrM reportada en la misma proporcion (ver Fazzini et al. 2021,
+# PMID 33477827, sobre el efecto de duplicados de PCR en el llamado de variantes de
+# baja frecuencia en mtDNA). namesort->fixmate->sort es el orden que exige markdup.
+rule separar_hospedador:
+    input:
+        r1  = RES + "/qc/{m}.clean.R1.fastq.gz",
+        r2  = RES + "/qc/{m}.clean.R2.fastq.gz",
+        idx = multiext(config["indice_humano"],
+                       ".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2"),
+    output:
+        bam = RES + "/bam/{m}.human.bam",
+        dup = RES + "/bam/{m}.markdup_stats.txt",
+        h1  = RES + "/host/{m}.human.R1.fastq.gz",
+        h2  = RES + "/host/{m}.human.R2.fastq.gz",
+        hs  = RES + "/host/{m}.human.singletons.fastq.gz",
+    params:
+        pre  = config["indice_humano"],
+        modo = config["modo_bowtie2"],
+    threads: 8
+    resources: mem_mb = 6000        # el índice de GRCh38 ronda 4 GB en RAM; se ajusta con el piloto
+    benchmark: BENCH + "/separar_hospedador/{m}.tsv"
+    log: LOGS + "/bowtie2/{m}.log"
+    shell:
+        pipefail("bowtie2 -x {params.pre} -1 {input.r1} -2 {input.r2} {params.modo} "
+              "-p {threads} 2> {log} | samtools view -b -F 260 - "
+              "| samtools sort -n -@ 4 - "
+              "| samtools fixmate -m -@ 4 - - "
+              "| samtools sort -@ 4 - "
+              "| samtools markdup -s -f {output.dup} - {output.bam} && "
+              "samtools index {output.bam} && "
+              "samtools fastq -1 {output.h1} -2 {output.h2} -0 /dev/null -s {output.hs} -n {output.bam}")
+
+
+# ---- 4. lecturas por cromosoma (incluye chrM) ----
+rule idxstats:
+    input:  RES + "/bam/{m}.human.bam"
+    output: RES + "/bam/{m}.idxstats.txt"
+    benchmark: BENCH + "/idxstats/{m}.tsv"
+    shell:  pipefail("samtools idxstats {input} > {output}")
+
+
+# ---- 4b. cobertura por mosdepth, sin BED (bases alineadas, no lecturas x
+# largo) -- UNA sola version, siempre SIN duplicados (-F 1796 = 4 no mapeada +
+# 256 secundaria + 512 QC-fail + 1024 duplicada). Reorganizacion de
+# fraccion_hospedador.tsv (2026-10-09): antes esto corria a un umbral fijo
+# (config["umbral_mapq_cobertura"]) con dos pasadas (con/sin duplicados); la
+# pasada "con duplicados" se verifico real (10 muestras, res/corrida_completa)
+# y la caida por duplicados en chrM resulto del mismo orden que la tasa medida
+# (7,8-23,1% de caida vs 7,1-20,6% de duplicados), asi que no hacia falta
+# conservarla en el pipeline. Ahora corre a los dos umbrales que importan
+# (UMBRALES_COBERTURA, abajo) -- mismo costo total (2 corridas de mosdepth por
+# muestra en los dos casos). cobertura_chrM_q* NO necesita una corrida aparte:
+# el summary.txt ya trae una fila por contig, incluido chrM.
+UMBRALES_COBERTURA = [20, 30]
+
+rule cobertura_mosdepth:
+    input:  RES + "/bam/{m}.human.bam"
+    output: RES + "/cobertura/{m}.q{umbral}.mosdepth.summary.txt"
+    wildcard_constraints: umbral = "20|30"
+    params:
+        prefijo = RES + "/cobertura/{m}.q{umbral}",
+    threads: 4
+    benchmark: BENCH + "/cobertura_mosdepth/{m}.q{umbral}.tsv"
+    log: LOGS + "/cobertura_mosdepth/{m}.q{umbral}.log"
+    shell:
+        pipefail("mosdepth -n -t {threads} -Q {wildcards.umbral} -F 1796 {params.prefijo} {input} 2> {log}")
+
+
+# ---- 5. control de falsos positivos sobre datos reales ----
+# Corre kraken2 dos veces: una --paired sobre h1/h2, otra single-end sobre las
+# singletons (ver separar_hospedador) -- kraken2 no admite mezclar --paired con
+# un tercer archivo suelto en la misma corrida, y unir a mano los dos reportes
+# jerarquicos de salida no vale la pena (nada los lee programaticamente, son
+# para revision manual). Quedan como reportes separados.
+# OJO verificado con una corrida real: si el archivo de entrada tiene 0 lecturas
+# (comun para las singletons, van a ser pocas), kraken2 igual crea --report
+# (vacio) pero NO crea --output -- sin el touch de abajo, Snakemake fallaria
+# esa muestra por "output faltante" pese a que kraken2 termino bien (exit 0).
+rule kraken2_control:
+    input:
+        h1 = RES + "/host/{m}.human.R1.fastq.gz",
+        h2 = RES + "/host/{m}.human.R2.fastq.gz",
+        hs = RES + "/host/{m}.human.singletons.fastq.gz",
+    output:
+        rep    = RES + "/kraken/{m}.report.txt",
+        out    = RES + "/kraken/{m}.kraken.txt",
+        rep_s  = RES + "/kraken/{m}.singletons.report.txt",
+        out_s  = RES + "/kraken/{m}.singletons.kraken.txt",
+    params:
+        db = config["kraken_db"],
+    threads: 8
+    # --memory-mapping: SIGUE puesto aunque ahora se pida un nodo entero (~125 GB) para
+    # la base completa (~109,9 GB de indice) -- el margen real (125-109,9 = ~15 GB) sigue
+    # siendo chico si Snakemake corre otra regla en paralelo (ej. separar_hospedador,
+    # ~6 GB) mas el propio SO. --memory-mapping deja que el kernel libere paginas del
+    # indice bajo presion en vez de arriesgar OOM-kill directo. NO garantiza RSS bajo:
+    # los lookups de k-mer son practicamente aleatorios contra toda la tabla hash.
+    # mem_mb=115000 refleja el tamaño real de la base completa (antes 15000, para la
+    # capada de 14,9 GB) -- ajustar si se vuelve a la capada.
+    resources: mem_mb = 115000
+    benchmark: BENCH + "/kraken2_control/{m}.tsv"
+    log: LOGS + "/kraken/{m}.log"
+    shell:
+        # comandos separados por ';', no '&&' encadenado con el touch final: con
+        # set -e, un cmd1 que falla dentro de 'cmd1 && cmd2' NO aborta el script
+        # (solo el ULTIMO de una lista && dispara -e) -- verificado corriendo
+        # 'set -e; false && echo B; echo C' (imprime C, exit 0). Con comandos
+        # sueltos separados por ';', cualquiera de los dos que falle si aborta.
+        pipefail("kraken2 --db {params.db} --memory-mapping --paired {input.h1} {input.h2} "
+              "--threads {threads} --report {output.rep} --output {output.out} 2> {log} ; "
+              "touch {output.rep} {output.out} ; "
+              "kraken2 --db {params.db} --memory-mapping {input.hs} "
+              "--threads {threads} --report {output.rep_s} --output {output.out_s} 2>> {log} ; "
+              "touch {output.rep_s} {output.out_s}")
+
+
+# ---- 5c. kraken2 como resultado reportado (C4):
+# suma pareadas + singletons (kraken2_control las corre por separado) para no
+# ignorar lo que kraken2 encontro en las singletons -- ver resumen_kraken.py.
+rule resumen_kraken:
+    input:
+        rep   = RES + "/kraken/{m}.report.txt",
+        rep_s = RES + "/kraken/{m}.singletons.report.txt",
+    output: RES + "/reporte/parcial_kraken/{m}.tsv"
+    shell:
+        "python workflow/scripts/resumen_kraken.py {input.rep} {input.rep_s} {wildcards.m} {output}"
+
+
+rule reporte_kraken:
+    input: expand(RES + "/reporte/parcial_kraken/{m}.tsv", m=MUESTRAS)
+    output: RES + "/reporte/kraken_control.tsv"
+    run:
+        with open(output[0], "w") as out:
+            out.write("\t".join(COLUMNAS_KRAKEN) + "\n")
+            for f in input:
+                out.write(open(f).read())
+
+
+# ---- 6. resumen por muestra: se genera apenas ESA muestra termina, sin
+# esperar a las demas. Pensado para poder ver el progreso mientras el resto de
+# una corrida larga (93 muestras en el cluster) sigue en marcha -- cada muestra
+# escribe su propio archivo, no hay que esperar a reporte_fraccion (que si
+# necesita las 93) para tener numeros reales de las que ya terminaron.
+# input.bam: resumen_muestra.py filtra el BAM por MAPQ para calcular los dos
+# umbrales (UMBRALES_COBERTURA = [20, 30]). Para mirar el progreso en
+# cualquier momento (ver COLUMNAS_RESUMEN para el header completo):
+#   cat res/{corrida}/reporte/parcial/*.tsv | column -t
+rule resumen_muestra:
+    input:
+        bam  = RES + "/bam/{m}.human.bam",
+        json = RES + "/qc/{m}_fastp.json",
+        dup  = RES + "/bam/{m}.markdup_stats.txt",
+        cob_q20 = RES + "/cobertura/{m}.q20.mosdepth.summary.txt",
+        cob_q30 = RES + "/cobertura/{m}.q30.mosdepth.summary.txt",
+    output: RES + "/reporte/parcial/{m}.tsv"
+    shell:
+        "python workflow/scripts/resumen_muestra.py {input.bam} {input.json} {input.dup} {input.cob_q20} {input.cob_q30} {wildcards.m} {output}"
+
+
+# ---- 7. consolidar la fracción de hospedador de todas las muestras ----
+rule reporte_fraccion:
+    input: expand(RES + "/reporte/parcial/{m}.tsv", m=MUESTRAS)
+    output:
+        tsv = RES + "/reporte/fraccion_hospedador.tsv",
+        doc = RES + "/reporte/fraccion_hospedador_columnas.md",
+    run:
+        with open(output.tsv, "w") as out:
+            out.write("\t".join(COLUMNAS_RESUMEN) + "\n")
+            for f in input:
+                out.write(open(f).read())
+        with open(output.doc, "w") as out:
+            out.write(
+                "# Columnas de `fraccion_hospedador.tsv`\n\n"
+                "Convencion de nombres:\n\n"
+                "- sin prefijo -> conteo absoluto de lecturas\n"
+                "- `cobertura_` -> profundidad por base (mosdepth, siempre sin duplicados)\n"
+                "- `frac_` -> proporcion de 0 a 1\n\n"
+                "Todo a dos umbrales de MAPQ (q20, q30) -- no hay barrido de 5 umbrales, "
+                "ese ya cumplio su proposito (ver `rule barrido_mapq`, comentada en el "
+                "Snakefile) y justifico fijar 30 como el umbral de trabajo.\n\n"
+                "| Columna | Que es | Unidad |\n"
+                "|---|---|---|\n"
+                "| `muestra` | id de la muestra | -- |\n"
+                "| `lecturas_qc` | lecturas totales despues de `fastp` | conteo |\n"
+                "| `host_q20`, `host_q30` | lecturas del hospedador (`-F 260`), filtradas por MAPQ | conteo |\n"
+                "| `lecturas_chrM_q20`, `lecturas_chrM_q30` | de las anteriores, las de chrM | conteo |\n"
+                "| `lecturas_nuclear_q20`, `lecturas_nuclear_q30` | de las anteriores, chr1-22/chrX/chrY | conteo |\n"
+                "| `lecturas_otros_q20`, `lecturas_otros_q30` | de las anteriores, contigs no ubicados/_random/_alt/decoys | conteo |\n"
+                "| `cobertura_nuclear_q20`, `cobertura_nuclear_q30` | profundidad media del genoma nuclear | profundidad/base |\n"
+                "| `cobertura_chrM_q20`, `cobertura_chrM_q30` | profundidad media de chrM | profundidad/base |\n"
+                "| `frac_duplicados_host` | tasa de duplicados de PCR (`markdup`), sobre el hospedador | proporcion 0-1 |\n"
+                "| `frac_duplicados_libreria` | tasa de duplicacion estimada por `fastp`, sobre la muestra completa | proporcion 0-1 |\n\n"
+                "Identidad por construccion: `lecturas_chrM_qN + lecturas_nuclear_qN + "
+                "lecturas_otros_qN == host_qN` para N en {20, 30} (verificado en "
+                "`resumen_muestra.py` con un `assert`, no hace falta chequearlo aparte).\n\n"
+                "**Nota sobre `sexo_genetico.tsv`:** esa tabla usa el `idxstats` SIN "
+                "filtrar (q0), no q20/q30 como este archivo -- es intencional (mas "
+                "lecturas dan una razon chrY:chrX mas estable), no un descuido.\n"
+            )
+
+
+# ==== Modulo de panel de SNPs nutrigenomicos (prompt.md) ====
+# Panel principal, y el UNICO en rule all: "nutrigen" (reemplaza a "gwas"
+# desde 2026-10-13) -- mismo universo que "int" (grpm_nutrigen_int.parquet,
+# 63.581 rs), ENTERO (no muestreado), filtrado por frecuencia alelica
+# (MAF > 0.05, ver panel_coordenadas.py). Motivo del cambio: el panel gwas
+# (grpm_nutrigen_int_gwas.parquet, 944 rs) trae evidencia de asociacion a
+# ENFERMEDAD (columnas GWAS_DISEASE/TRAIT, GWAS_OR-BETA) -- lo opuesto de lo
+# que busca un panel nutrigenomico general. Se verifico que el MAF bajo NO
+# era el problema real del panel gwas (medido sobre los 944: mediana 24%,
+# solo 0.5% con MAF<=0.001) -- el problema era estar en el catalogo GWAS en
+# si. "int" ya viene sin esas columnas de enfermedad.
+#
+# Paneles secundarios viejos (int muestreado a 2000 / full) -- COMENTADOS
+# (2026-10-17, decision tomada; antes solo estaban FUERA de rule all desde
+# 2026-10-06): la idea era mostrar que la conclusion no depende de que tan
+# amplio sea el panel, pero la cobertura nuclear global ya medida con
+# mosdepth responde esa misma pregunta sin medir nada nuevo, asi que se dejo
+# de generarlos (ver panel_extraer_rs.py). Los archivos que ya estaban en
+# disco (ref/panel/int_rs.tsv, full_rs.tsv, MUESTRA ALEATORIA de 2000,
+# semilla fija -- ver MUESTREO_SEMILLA en panel_extraer_rs.py) quedan, por si
+# se retoman.
+
+# ---- 1. extraer rs de cada nivel (gwas: completo; nutrigen: universo de
+# int ENTERO, sin muestrear) ----
+rule panel_extraer_rs:
+    input:
+        gwas = "ref/nutrigenetica/nutrigenetic_dataset/grpm_nutrigen_int_gwas.parquet",
+        inter = "ref/nutrigenetica/nutrigenetic_dataset/grpm_nutrigen_int.parquet",
+    output:
+        gwas = "ref/panel/gwas_rs.tsv",
+        nutrigen = "ref/panel/nutrigen_rs.tsv",
+    shell:
+        "python workflow/scripts/panel_extraer_rs.py"
+
+
+# ---- 2. rs -> coordenadas GRCh38 (API REST de Ensembl) ----
+# SIN generacion automatica a proposito: necesita salida a internet, que los
+# nodos de computo de este cluster pueden no tener (mismo motivo que
+# descargar_n90_cluster.sh). Se corre a mano, una sola vez, desde el nodo de
+# login o cualquier maquina con red:
+#   python workflow/preparacion_manual/panel_ensembl_cache.py                    # nutrigen (default del script)
+#   python workflow/preparacion_manual/panel_ensembl_cache.py ref/panel/gwas_rs.tsv  # gwas, si hace falta resolverlo aparte
+# Resumible (retoma lo que ya tiene en cache) y versiona el progreso cada 10
+# lotes, asi que cortarlo a mitad de camino no pierde lo ya resuelto.
+# nutrigen (63.581 rs, ~1.272 lotes de 50) es MUCHO mas lento que gwas solo
+# (944 rs, ~19 lotes) -- probado real: ~26s por lote desde una conexion
+# lenta (horas en total para nutrigen). Probar unos pocos lotes primero y, si se puede,
+# correrlo desde el nodo de login del cluster (mejor conexion) en vez de a mano
+# en una PC con red mas lenta.
+rule panel_ensembl_cache:
+    output: "ref/panel/ensembl_cache.json"
+    shell:
+        "test -f {output} || "
+        "{{ echo 'ERROR: falta {output}.' >&2; "
+        "echo 'No se genera automaticamente -- necesita salida a internet.' >&2; "
+        "echo 'Correr a mano: python workflow/preparacion_manual/panel_ensembl_cache.py' >&2; exit 1; }}"
+
+
+rule panel_coordenadas:
+    input:
+        rs = "ref/panel/{nivel}_rs.tsv",
+        cache = "ref/panel/ensembl_cache.json",
+    output:
+        coords = "ref/panel/{nivel}_coords.tsv",
+        descartes = "ref/panel/{nivel}_descartes.tsv",
+    wildcard_constraints: nivel = "gwas|nutrigen"  # int|full comentados (2026-10-17), ver panel_extraer_rs.py
+    shell:
+        "python workflow/scripts/panel_coordenadas.py {wildcards.nivel}"
+
+
+# ---- 3. BED, una base por SNP ----
+# El contig de referencia para chequear la nomenclatura es el idxstats de
+# CUALQUIER muestra ya procesada (todas comparten el mismo indice GRCh38) --
+# se usa la primera de la tabla de muestras.
+# BAM de referencia para el chequeo de nomenclatura de contigs: parametrizado
+# a proposito (2026-10-06) -- generar el BED localmente contra un BAM de
+# prueba podria esconder una discrepancia de nomenclatura que recien
+# aparezca con los BAM reales de la corrida de 90. Override:
+#   --config bam_referencia_contigs=227D
+# Default: la primera muestra de la tabla activa (ya correcto en una corrida
+# real en el cluster, donde MUESTRAS son las 90).
+MUESTRA_REF_CONTIGS = config.get("bam_referencia_contigs", MUESTRAS[0])
+
+rule panel_bed:
+    input:
+        coords = "ref/panel/{nivel}_coords.tsv",
+        idx = RES + f"/bam/{MUESTRA_REF_CONTIGS}.idxstats.txt",
+    output: "ref/panel/{nivel}.bed"
+    wildcard_constraints: nivel = "gwas|nutrigen"  # int|full comentados (2026-10-17), ver panel_extraer_rs.py
+    shell:
+        "python workflow/scripts/panel_bed.py {wildcards.nivel} {input.idx}"
+
+
+# ---- 4. cobertura del panel por muestra ----
+# Mismo criterio que cobertura_mosdepth (paso 0): MAPQ desde config.yaml,
+# duplicados excluidos de forma explicita (-F 1796). -T 1,2,4: con 1 base por
+# region, el conteo de "bases que superan el umbral" es 0/1 -- da directo si
+# esa posicion puntual cumple cada umbral, sin tener que leer profundidad y
+# despues comparar a mano.
+rule panel_mosdepth:
+    input:
+        bam = RES + "/bam/{m}.human.bam",
+        bed = "ref/panel/{nivel}.bed",
+    output:
+        regiones = RES + "/panel/{nivel}/{m}.regions.bed.gz",
+        umbrales = RES + "/panel/{nivel}/{m}.thresholds.bed.gz",
+    params:
+        mapq = config["umbral_mapq_cobertura"],
+        pre  = RES + "/panel/{nivel}/{m}",
+    wildcard_constraints: nivel = "gwas|nutrigen"  # int|full comentados (2026-10-17), ver panel_extraer_rs.py
+    threads: 4
+    benchmark: BENCH + "/panel_mosdepth/{nivel}/{m}.tsv"
+    log: LOGS + "/panel_mosdepth/{nivel}/{m}.log"
+    shell:
+        pipefail("mosdepth -n -t {threads} -Q {params.mapq} -F 1796 --by {input.bed} -T 1,2,4 "
+              "{params.pre} {input.bam} 2> {log}")
+
+
+# panel gwas COMENTADO (2026-10-13): reemplazado por "nutrigen" (ver nota en
+# rule all y en la cabecera del modulo, mas arriba). Se deja la regla y el
+# script (panel_resumen_gwas.py) SIN BORRAR -- recuperable de git de
+# cualquier forma, pero cuesta cero dejar la nota ademas, por si hace falta
+# comparar contra el panel viejo.
+# rule panel_resumen_gwas:
+#     input:
+#         regiones = expand(RES + "/panel/gwas/{m}.regions.bed.gz", m=MUESTRAS),
+#         umbrales = expand(RES + "/panel/gwas/{m}.thresholds.bed.gz", m=MUESTRAS),
+#         bed = "ref/panel/gwas.bed",
+#     output:
+#         larga       = RES + "/reporte/panel_gwas_larga.tsv.gz",
+#         por_snp     = RES + "/reporte/panel_gwas_por_snp.tsv",
+#         por_muestra = RES + "/reporte/panel_gwas_por_muestra.tsv",
+#         global_     = RES + "/reporte/panel_gwas_global.tsv",
+#     params:
+#         reporte_dir = RES + "/reporte",
+#         cob_dir     = RES + "/panel/gwas",
+#         muestras    = " ".join(MUESTRAS),
+#     shell:
+#         "python workflow/scripts/panel_resumen_gwas.py {params.reporte_dir} {params.cob_dir} {params.muestras}"
+
+
+# panel principal nuevo (nutrigen): mismo detalle que gwas tenia (las 4
+# salidas completas, incluida la tabla larga) -- reusa panel_resumen_detallado.py
+# (generalizacion de panel_resumen_gwas.py por nivel, 2026-10-13).
+rule panel_resumen_nutrigen:
+    input:
+        regiones = expand(RES + "/panel/nutrigen/{m}.regions.bed.gz", m=MUESTRAS),
+        umbrales = expand(RES + "/panel/nutrigen/{m}.thresholds.bed.gz", m=MUESTRAS),
+        bed = "ref/panel/nutrigen.bed",
+    output:
+        larga       = RES + "/reporte/panel_nutrigen_larga.tsv.gz",
+        por_snp     = RES + "/reporte/panel_nutrigen_por_snp.tsv",
+        por_muestra = RES + "/reporte/panel_nutrigen_por_muestra.tsv",
+        global_     = RES + "/reporte/panel_nutrigen_global.tsv",
+    params:
+        reporte_dir = RES + "/reporte",
+        cob_dir     = RES + "/panel/nutrigen",
+        muestras    = " ".join(MUESTRAS),
+    shell:
+        "python workflow/scripts/panel_resumen_detallado.py nutrigen {params.reporte_dir} {params.cob_dir} {params.muestras}"
+
+
+# paneles secundarios (int, full) -- COMENTADA (2026-10-17, decision tomada,
+# ver nota en la cabecera del modulo): solo hacian metricas globales, sin
+# tabla larga ni resumen por muestra (serian demasiadas combinaciones para
+# que valga la pena materializarlas, 63.581 y 160.278 rs x 90 muestras). Se
+# deja la regla y el script (panel_resumen_global.py) sin borrar por si se
+# retoman -- panel_extraer_rs.py ya no genera int_rs.tsv/full_rs.tsv, asi que
+# habria que descomentar eso tambien antes de volver a pedir esto.
+# rule panel_resumen_global:
+#     input:
+#         regiones = lambda w: expand(RES + "/panel/{nivel}/{m}.regions.bed.gz", nivel=w.nivel, m=MUESTRAS),
+#         umbrales = lambda w: expand(RES + "/panel/{nivel}/{m}.thresholds.bed.gz", nivel=w.nivel, m=MUESTRAS),
+#         bed = "ref/panel/{nivel}.bed",
+#     output: RES + "/reporte/panel_{nivel}_global.tsv"
+#     wildcard_constraints: nivel = "int|full"
+#     params:
+#         reporte_dir = RES + "/reporte",
+#         cob_dir     = lambda w: RES + f"/panel/{w.nivel}",
+#         muestras    = " ".join(MUESTRAS),
+#     shell:
+#         "python workflow/scripts/panel_resumen_global.py {wildcards.nivel} {params.reporte_dir} {params.cob_dir} {params.muestras}"
+
+
+# ---- 5. consolidar las tasas de duplicados (mediana, minimo, maximo) ----
+rule reporte_duplicados:
+    input: RES + "/reporte/fraccion_hospedador.tsv"
+    output: RES + "/reporte/duplicados_resumen.tsv"
+    shell:
+        "python workflow/scripts/duplicados_resumen.py {input} {output}"
+
+
+# ---- 6b. sexo genetico por muestra (C13): mismo
+# patron que resumen_muestra -- se genera apenas esa muestra termina, a partir
+# del idxstats que ya existe, sin tocar los BAMs ni esperar a las demas.
+rule sexo_genetico:
+    input:  RES + "/bam/{m}.idxstats.txt"
+    output: RES + "/reporte/sexo/{m}.tsv"
+    shell:
+        "python workflow/scripts/sexo_genetico.py {input} {wildcards.m} {output}"
+
+
+# ---- 7b. consolidar el sexo genetico predicho de todas las muestras.
+# La comparacion contra el sexo declarado en los metadatos clinicos (cuando
+# esten disponibles) es un paso aparte, fuera del pipeline: un join de esta
+# tabla contra esa columna y un % de coincidencia.
+rule reporte_sexo:
+    input: expand(RES + "/reporte/sexo/{m}.tsv", m=MUESTRAS)
+    output: RES + "/reporte/sexo_genetico.tsv"
+    run:
+        with open(output[0], "w") as out:
+            out.write("\t".join(COLUMNAS_SEXO) + "\n")
+            for f in input:
+                out.write(open(f).read())
+
+
+# ---- 7c. figura del barrido de umbral de MAPQ -- COMENTADA (2026-10-09), ver
+# nota en rule all. fraccion_hospedador.tsv ya no trae frac_host_q*/
+# cobertura_chrM_q* (el barrido de 5 umbrales), asi que esta regla fallaria
+# si se descomentara sin tambien revertir esa parte de la reorganizacion.
+# rule barrido_mapq:
+#     input:  RES + "/reporte/fraccion_hospedador.tsv"
+#     output: RES + "/reporte/barrido_mapq.png"
+#     shell: f"python workflow/scripts/figura_barrido_mapq.py {RES}/reporte/fraccion_hospedador.tsv {RES}/reporte/barrido_mapq.png"
+
+
+# ---- 8. consolidar la medición de recursos de todas las reglas ----
+# Depende de todo lo demás: se corre última, cuando ya hay bench/*/*.tsv de cada
+# trabajo.
+rule recursos:
+    input:
+        # con DATOS_PRE la regla 'preparar' nunca corre (ver arriba), asi que no
+        # hay bench/preparar/*.tsv que pedir -- pedirlo igual haria que Snakemake
+        # la corra por las dudas, deshaciendo el bypass.
+        ([] if DATOS_PRE else expand(BENCH + "/preparar/{m}.tsv", m=MUESTRAS)),
+        expand(BENCH + "/fastp/{m}.tsv",               m=MUESTRAS),
+        expand(BENCH + "/separar_hospedador/{m}.tsv",  m=MUESTRAS),
+        expand(BENCH + "/idxstats/{m}.tsv",            m=MUESTRAS),
+        expand(BENCH + "/kraken2_control/{m}.tsv",     m=MUESTRAS),
+    output:
+        det = RES + "/reporte/recursos.tsv",
+        res = RES + "/reporte/recursos_resumen.tsv",
+    shell: f"python workflow/scripts/consolidar_recursos.py {BENCH} {RES}/reporte"
+
+
+# ---- 9. figura de recursos: tiempo por etapa y pico de RAM contra el techo de la PC ----
+rule figura_recursos:
+    input:  RES + "/reporte/recursos.tsv"
+    output: RES + "/reporte/recursos.png"
+    params:
+        ram = config.get("ram_total_gb", 15),
+    shell: f"python workflow/scripts/figura_recursos.py {{params.ram}} {RES}/reporte/recursos.tsv {RES}/reporte/recursos.png"

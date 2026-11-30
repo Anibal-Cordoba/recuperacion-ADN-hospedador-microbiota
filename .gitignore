@@ -1,0 +1,86 @@
+# Qué NO va al repositorio
+#
+# Criterio: se versiona el código y los reportes consolidados. 
+# Quedan afuera los datos crudos, los intermedios pesados y
+# todo lo que sea genotipo humano individual.
+
+# ── IDENTIFICADORES DE PACIENTE — nunca, bajo ninguna circunstancia ──
+herramienta/config/zr26499_rawdata_links.tsv
+tesis/analisis/salidas/tabla0_clave_NO_VERSIONAR_*.csv
+# los logs del trabajo de descarga imprimen las URLs de los datos crudos
+tesis/logs_cluster/descarga_*
+
+# ── tablas de la cohorte (tesis/config/) ──
+# Hoy versionadas: el flujo no corre sin ellas y son lo que da reproducibilidad.
+# Asocian código de muestra con diagnóstico, no con persona. PENDIENTE de
+# decidir con la codirectora antes de publicar el repositorio.
+
+# DATOS CRUDOS
+crudo/
+*.fastq
+*.fastq.gz
+
+# REFERENCIAS PESADAS
+herramienta/ref/GRCh38*
+herramienta/ref/T2T-CHM13* #en algún momento se usó, pero no es la referencia final se queda por precaución
+herramienta/ref/k2_pluspf*/
+herramienta/ref/chrM.fa
+herramienta/ref/chrM.fa.fai
+herramienta/ref/nutrigenetica/
+
+# ARCHIVOS PESADOS
+# Los intermedios de la corrida son pesados y no aportan información nueva, así que
+# quedan afuera. Los reportes consolidados sí se versionan, y son los que
+# permiten revisar la corrida desde GitHub.
+bam/
+host/
+qc/
+# la regla kraken2_control produce cuatro archivos por muestra: dos de
+# asignacion por lectura (.kraken.txt) y dos de resumen por taxon
+# (.report.txt). El resultado que importa ya esta consolidado en
+# res/{corrida}/reporte/kraken_control.tsv, asi que la carpeta entera queda afuera.
+kraken/
+*.idxstats.txt
+*.markdup_stats.txt
+*.bam
+*.bai
+*.sam
+*.cram
+
+# GENOTIPO HUMANO INDIVIDUAL 
+# quedan afuera por precaución, aunque no se trabajen a futuro pueden llegar a ser utiles.
+*.vcf
+*.vcf.gz
+
+# REPORTES PARCIALES DE ANÁLISIS
+parcial/
+parcial_chrM/
+parcial_kraken/
+**/reporte/sexo/
+tesis/res/*/reporte/pileup_*.tsv
+tesis/res/*/panel/
+
+#DATOS CRUDOS DE MULTIQC
+res/*/multiqc/*/multiqc_data/
+
+# SNAKEMAKE: ARCHIVOS DE LOGS Y BENCHMARKS 
+.snakemake/
+logs/
+logs_cluster/
+bench/**/*.time.txt
+# PYTHON
+__pycache__/
+*.pyc
+.venv/
+env/
+
+# IDE
+.vscode/settings.json
+.claude/
+.DS_Store
+Thumbs.db
+
+# Mis planes de trabajo y correcciones, que no son parte del proyecto en sí
+docs/plan_correcciones.md
+# Por si en algún momento se empaqueta el proyecto para compartirlo.
+*.tar.gz
