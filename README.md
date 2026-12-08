@@ -47,3 +47,7 @@ Instalación, preparación de referencias y ejecución: ver
 Este repositorio contiene solo el código del flujo de trabajo. No incluye datos
 de secuenciación, metadatos clínicos, tablas de muestras ni resultados por
 muestra, que pertenecen al ensayo clínico del que provienen las muestras.
+
+## Autoría
+
+Desarrollado por Aníbal Córdoba como parte de su tesina de grado (Facultad de Ingeniería, UNER).
